@@ -1,0 +1,18 @@
+# leanpcs-stealth
+
+Self-funded stealth sweeps with 96-byte proof references and explicit-target EIP-8141 frame model.
+
+## Commands
+
+- cd protocol && forge test -vv
+- ./scripts/fuzz-ci.sh
+- cd protocol/sdk && npm test
+
+## Contracts
+
+- protocol/src/LeanPcsStealthVerifier.sol
+- protocol/src/SelfFundedStealthFrame.sol
+
+## Limits
+
+Unaudited reference model. Checks 96-byte envelope and commitment binding without on-chain FRI opening; models EIP-8141 frames rather than full client decoding; no ZK gas-note unlinkability proof.
