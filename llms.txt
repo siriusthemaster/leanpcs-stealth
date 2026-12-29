@@ -15,4 +15,4 @@ Self-funded stealth sweeps with 96-byte proof references and explicit-target EIP
 
 ## Limits
 
-Unaudited reference model. Checks 96-byte envelope and commitment binding without on-chain FRI opening; models EIP-8141 frames rather than full client decoding; no ZK gas-note unlinkability proof.
+Unaudited reference model. Checks 96-byte envelope and commitment binding without on-chain FRI opening; models EIP-8141 frames rather than full client decoding; no ZK gas-note unlinkability proof. Spending a gas note reveals its opening and requires an ECDSA signature by the note owner; the SDK frame builder does not yet include note openings or signatures.

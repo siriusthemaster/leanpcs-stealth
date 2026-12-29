@@ -18,18 +18,20 @@ contract VectorExport is Test {
         uint256[3] memory sizes = [uint256(1), 3, 8];
         for (uint256 k = 0; k < sizes.length; k++) {
             uint256 n = sizes[k];
-            FrameTxBuilder.NoteSeed[] memory seeds = new FrameTxBuilder.NoteSeed[](n);
+            bytes32[] memory secrets = new bytes32[](n);
+            uint256[] memory values = new uint256[](n);
             for (uint256 i = 0; i < n; i++) {
-                seeds[i] = FrameTxBuilder.NoteSeed({secret: keccak256(abi.encode("bench", uint256(901), i)), value: 1 ether});
+                secrets[i] = keccak256(abi.encode("bench", uint256(901), i));
+                values[i] = 1 ether;
             }
             (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
-                b.statements(n, 901, seeds);
+                b.statementsFromSecrets(n, 901, secrets, values);
             LeanPcsStealthVerifier.ProofReference memory ref = v.deriveProofRef(st, c);
             console2.log("VECTOR n", n);
             console2.log(string.concat("chainid ", vm.toString(block.chainid)));
             console2.log(string.concat("verifier ", vm.toString(address(v))));
             for (uint256 i = 0; i < n; i++) {
-                console2.log(string.concat("secret ", vm.toString(seeds[i].secret)));
+                console2.log(string.concat("secret ", vm.toString(secrets[i])));
                 console2.log(string.concat("commitment ", vm.toString(c[i])));
                 console2.log(string.concat("nullifier ", vm.toString(nn[i])));
                 console2.log(string.concat("stealth ", vm.toString(st[i].stealthAccount)));

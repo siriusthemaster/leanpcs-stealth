@@ -25,15 +25,29 @@ contract LeanPcsStealthTest is Test {
     function _seeds(uint256 n, uint256 salt, uint256 value) internal pure returns (FrameTxBuilder.NoteSeed[] memory s) {
         s = new FrameTxBuilder.NoteSeed[](n);
         for (uint256 i = 0; i < n; i++) {
-            s[i] = FrameTxBuilder.NoteSeed({secret: keccak256(abi.encode("secret", salt, i)), value: value});
+            s[i] = FrameTxBuilder.NoteSeed({
+                ownerKey: _key(keccak256(abi.encode("owner", salt, i))),
+                salt: keccak256(abi.encode("secret", salt, i)),
+                value: value
+            });
         }
+    }
+
+    /// @dev Disposable test key in [1, secp256k1n).
+    function _key(bytes32 seed) internal pure returns (uint256) {
+        return (uint256(seed) % (0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141 - 1)) + 1;
     }
 
     function _deposit(FrameTxBuilder.NoteSeed[] memory s) internal {
         for (uint256 i = 0; i < s.length; i++) {
             vm.deal(address(this), s[i].value);
-            frames.depositGasNote{value: s[i].value}(frames.noteCommitment(s[i].secret, s[i].value));
+            frames.depositGasNote{value: s[i].value}(builder.commitmentOf(s[i]));
         }
+    }
+
+    /// @dev Re-sign after mutating any signed field of a transaction built by _tx(n, salt, value).
+    function _resign(SelfFundedStealthFrame.FrameTx memory tx_, uint256 n, uint256 salt, uint256 value) internal view {
+        tx_.noteAuths = builder.authorize(tx_, _seeds(n, salt, value));
     }
 
     function _tx(uint256 n, uint256 salt, uint256 noteValue)
@@ -53,6 +67,7 @@ contract LeanPcsStealthTest is Test {
         tx_.gasNoteCommitments = c;
         tx_.gasNoteNullifiers = nn;
         tx_.frames = builder.frames(address(sweepTarget), n);
+        tx_.noteAuths = builder.authorize(tx_, seeds);
     }
 
     // ---------------- verifier ----------------
@@ -173,6 +188,7 @@ contract LeanPcsStealthTest is Test {
         SelfFundedStealthFrame.FrameTx memory tx_ = _tx(1, 13, 1 ether);
         frames.execute(tx_, 50_000);
         tx_.nonce = frames.nonceOf(sender);
+        _resign(tx_, 1, 13, 1 ether);
         vm.expectRevert(
             abi.encodeWithSelector(LeanPcsStealthVerifier.SweepNullifierSpent.selector, tx_.statements[0].sweepNullifier)
         );
@@ -272,6 +288,7 @@ contract LeanPcsStealthTest is Test {
         fee = uint64(bound(fee, 1, 100 gwei));
         SelfFundedStealthFrame.FrameTx memory tx_ = _tx(1, 31, noteValue);
         tx_.maxFeePerGas = fee;
+        _resign(tx_, 1, 31, noteValue);
         if (frames.maxCost(tx_) > noteValue) {
             vm.expectPartialRevert(SelfFundedStealthFrame.InsufficientGasNote.selector);
             frames.execute(tx_, gasUsed);

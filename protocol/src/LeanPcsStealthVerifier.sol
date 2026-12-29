@@ -242,8 +242,13 @@ contract LeanPcsStealthVerifier {
     }
 
     /// @notice Record consumption of the sweep nullifiers of a successfully executed batch.
-    function consumeSweeps(bytes32 commitmentRoot, SweepStatement[] calldata statements) external {
+    /// @dev The commitment root is re-derived here from the checked binding instead of being taken
+    ///      from the caller, so batchSeen and verifiedBatches only ever count bound batches.
+    function consumeSweeps(bytes calldata proofRef, SweepStatement[] calldata statements, bytes32[] calldata commitments)
+        external
+    {
         if (!isConsumer[msg.sender]) revert NotConsumer();
+        bytes32 commitmentRoot = checkBinding(proofRef, statements, commitments);
         for (uint256 i = 0; i < statements.length; i++) {
             bytes32 sn = statements[i].sweepNullifier;
             if (sweepNullifierUsed[sn]) revert SweepNullifierSpent(sn);

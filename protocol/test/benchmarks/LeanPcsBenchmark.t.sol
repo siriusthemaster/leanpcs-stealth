@@ -27,9 +27,13 @@ contract LeanPcsBenchmarkTest is Test {
     function _tx(uint256 n, uint256 salt) internal returns (SelfFundedStealthFrame.FrameTx memory tx_) {
         FrameTxBuilder.NoteSeed[] memory seeds = new FrameTxBuilder.NoteSeed[](n);
         for (uint256 i = 0; i < n; i++) {
-            seeds[i] = FrameTxBuilder.NoteSeed({secret: keccak256(abi.encode("bench", salt, i)), value: 1 ether});
+            seeds[i] = FrameTxBuilder.NoteSeed({
+                ownerKey: _key(keccak256(abi.encode("bench-owner", salt, i))),
+                salt: keccak256(abi.encode("bench", salt, i)),
+                value: 1 ether
+            });
             vm.deal(address(this), 1 ether);
-            frames.depositGasNote{value: 1 ether}(frames.noteCommitment(seeds[i].secret, 1 ether));
+            frames.depositGasNote{value: 1 ether}(builder.commitmentOf(seeds[i]));
         }
         (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
             builder.statements(n, salt, seeds);
@@ -42,7 +46,13 @@ contract LeanPcsBenchmarkTest is Test {
         tx_.gasNoteCommitments = c;
         tx_.gasNoteNullifiers = nn;
         tx_.frames = builder.frames(address(sweepTarget), 1);
+        tx_.noteAuths = builder.authorize(tx_, seeds);
     }
+
+    function _key(bytes32 seed) internal pure returns (uint256) {
+        return (uint256(seed) % (0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141 - 1)) + 1;
+    }
+
 
     function _measureBinding(uint256 n, uint256 salt) internal returns (uint256 used) {
         SelfFundedStealthFrame.FrameTx memory tx_ = _tx(n, salt);

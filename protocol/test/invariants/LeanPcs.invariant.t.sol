@@ -16,6 +16,8 @@ contract FrameHandler is Test {
     address internal constant SENDER = address(0x5E4D);
 
     SelfFundedStealthFrame.FrameTx[] internal history;
+    /// @dev (salt, n, noteValue) per history entry, so a replay can be re-signed by the note owners.
+    uint256[3][] internal historyMeta;
     mapping(bytes32 => uint256) public sweepConsumptions;
     mapping(bytes32 => uint256) public gasNoteConsumptions;
 
@@ -35,17 +37,36 @@ contract FrameHandler is Test {
         SWEEP = s;
     }
 
+    function _key(bytes32 seed) internal pure returns (uint256) {
+        return (uint256(seed) % (0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141 - 1)) + 1;
+    }
+
+    function _seeds(uint256 s, uint256 n, uint256 noteValue) internal pure returns (FrameTxBuilder.NoteSeed[] memory seeds) {
+        seeds = new FrameTxBuilder.NoteSeed[](n);
+        for (uint256 i = 0; i < n; i++) {
+            seeds[i] = FrameTxBuilder.NoteSeed({
+                ownerKey: _key(keccak256(abi.encode("h-owner", s, i))),
+                salt: keccak256(abi.encode("h-secret", s, i)),
+                value: noteValue
+            });
+        }
+    }
+
+    function _push(SelfFundedStealthFrame.FrameTx memory tx_, uint256 n, uint256 noteValue) internal {
+        history.push(tx_);
+        historyMeta.push([salt, n, noteValue]);
+    }
+
     function _build(uint256 n, uint256 noteValue, bool deposit)
         internal
         returns (SelfFundedStealthFrame.FrameTx memory tx_)
     {
         salt += 1;
-        FrameTxBuilder.NoteSeed[] memory seeds = new FrameTxBuilder.NoteSeed[](n);
+        FrameTxBuilder.NoteSeed[] memory seeds = _seeds(salt, n, noteValue);
         for (uint256 i = 0; i < n; i++) {
-            seeds[i] = FrameTxBuilder.NoteSeed({secret: keccak256(abi.encode("h-secret", salt, i)), value: noteValue});
             if (deposit) {
                 vm.deal(address(this), noteValue);
-                FRAMES.depositGasNote{value: noteValue}(FRAMES.noteCommitment(seeds[i].secret, noteValue));
+                FRAMES.depositGasNote{value: noteValue}(BUILDER.commitmentOf(seeds[i]));
                 ghostDeposited += noteValue;
             }
         }
@@ -60,6 +81,7 @@ contract FrameHandler is Test {
         tx_.gasNoteCommitments = c;
         tx_.gasNoteNullifiers = nn;
         tx_.frames = BUILDER.frames(address(SWEEP), 1);
+        tx_.noteAuths = BUILDER.authorize(tx_, seeds);
     }
 
     function executeBatch(uint8 n, uint96 noteValue, uint32 gasUsed, bool sweepFails) external {
@@ -74,15 +96,20 @@ contract FrameHandler is Test {
                 if (!r.sweepReverted) sweepConsumptions[tx_.statements[i].sweepNullifier] += 1;
             }
             if (r.sweepReverted) revertedSweeps += 1;
-            history.push(tx_);
+            _push(tx_, n, noteValue);
         } catch {}
         SWEEP.setRevert(false);
     }
 
     function replayHistory(uint256 index) external {
         if (history.length == 0) return;
-        SelfFundedStealthFrame.FrameTx memory tx_ = history[index % history.length];
+        uint256 k = index % history.length;
+        SelfFundedStealthFrame.FrameTx memory tx_ = history[k];
         tx_.nonce = FRAMES.nonceOf(SENDER);
+        // Re-sign with the original note owners so the replay is rejected by nullifier and note
+        // state, not merely by a stale signature.
+        uint256[3] memory m = historyMeta[k];
+        tx_.noteAuths = BUILDER.authorize(tx_, _seeds(m[0], m[1], m[2]));
         doubleSpendAttempts += 1;
         try FRAMES.execute(tx_, 50_000) {
             doubleSpendAccepted += 1;
@@ -98,7 +125,7 @@ contract FrameHandler is Test {
         try FRAMES.execute(tx_, 50_000) {
             emptyTargetAccepted += 1;
         } catch {}
-        history.push(tx_);
+        _push(tx_, n, 1 ether);
     }
 
     function withdrawRefunds() external {
