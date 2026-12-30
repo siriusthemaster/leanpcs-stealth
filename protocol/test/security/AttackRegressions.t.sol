@@ -37,13 +37,14 @@ contract AttackRegressionsTest is Test {
         view
         returns (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c)
     {
+        bytes32 id = keccak256(abi.encode("any", sweepNullifier));
         st = new LeanPcsStealthVerifier.SweepStatement[](1);
         st[0] = LeanPcsStealthVerifier.SweepStatement({
             stealthAccount: attacker,
             destination: attacker,
             amount: 0,
-            stealthId: keccak256("any"),
-            sweepNullifier: sweepNullifier,
+            stealthId: id,
+            sweepNullifier: verifier.sweepNullifierFor(attacker, id),
             gasNoteCommitment: commitment
         });
         c = new bytes32[](1);
@@ -92,7 +93,7 @@ contract AttackRegressionsTest is Test {
         vm.expectRevert(SelfFundedStealthFrame.LengthMismatch.selector);
         frames.execute(t, 0);
         assertEq(frames.refundCredit(attacker), 0);
-        (,, bool spent) = frames.notes(commitment);
+        (,, bool spent) = frames.notes(frames.noteId(victim, commitment));
         assertFalse(spent, "victim note untouched");
     }
 

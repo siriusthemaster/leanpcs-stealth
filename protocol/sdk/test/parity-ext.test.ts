@@ -11,17 +11,20 @@ import {
   gasNoteLeaf,
   merkleRoot,
   sweepLeaf,
+  sweepNullifierFor,
   verifyProofRefBinding,
   type SweepStatement,
 } from "../src/leanpcs.ts";
-import { noteCommitment, noteNullifier } from "../src/gasNoteFrame.ts";
+import { noteCommitment, noteId, noteNullifier } from "../src/gasNoteFrame.ts";
 import { bytesToHex, hexToBytes, keccak256 } from "../src/keccak.ts";
 
 interface ExtVector {
   n: number;
   chainId: bigint;
   verifier: string;
+  depositor: string;
   secrets: string[];
+  noteIds: string[];
   commitments: string[];
   nullifiers: string[];
   statements: SweepStatement[];
@@ -44,15 +47,17 @@ function loadExt(): ExtVector[] {
     if (!key) continue;
     if (key === "VECTOR") {
       cur = {
-        n: Number(parts[2]), chainId: 0n, verifier: "", secrets: [], commitments: [], nullifiers: [], statements: [],
+        n: Number(parts[2]), chainId: 0n, verifier: "", depositor: "", secrets: [], noteIds: [], commitments: [], nullifiers: [], statements: [],
         batchRoot: "", gasNotesRoot: "", commitmentRoot: "", evalChallenge: "", openingDigest: "",
       };
       out.push(cur);
     } else if (!cur) continue;
     else if (key === "chainid") cur.chainId = BigInt(value);
     else if (key === "verifier") cur.verifier = value;
+    else if (key === "depositor") cur.depositor = value;
     else if (key === "sweepnull") {
       cur.secrets.push(p.secret);
+      cur.noteIds.push(p.noteid);
       cur.commitments.push(p.commitment);
       cur.nullifiers.push(p.nullifier);
       cur.statements.push({
@@ -88,8 +93,13 @@ for (const v of vectors) {
   test(`gas-note commitment and nullifier match Solidity for batch of ${v.n}`, () => {
     v.secrets.forEach((s, i) => {
       assert.equal(noteCommitment(s, 10n ** 18n), v.commitments[i]);
-      assert.equal(noteNullifier(s), v.nullifiers[i]);
+      assert.equal(noteId(v.depositor, v.commitments[i]), v.noteIds[i]);
+      assert.equal(noteNullifier(s, v.noteIds[i]), v.nullifiers[i]);
     });
+  });
+
+  test(`sweep nullifiers are bound to their stealth accounts for batch of ${v.n}`, () => {
+    for (const st of v.statements) assert.equal(sweepNullifierFor(st.stealthAccount, st.stealthId), st.sweepNullifier);
   });
 
   if (v.n <= MAX_BATCH) {
@@ -155,9 +165,13 @@ function randomBatch(r: () => number, n: number): { st: SweepStatement[]; c: str
   for (let i = 0; i < n; i++) {
     const commitment = hex32(r);
     c.push(commitment);
+    const stealthAccount = addr(r);
+    const destination = addr(r);
+    const amount = BigInt(r()) + 1n;
+    const stealthId = hex32(r);
     st.push({
-      stealthAccount: addr(r), destination: addr(r), amount: BigInt(r()) + 1n, stealthId: hex32(r),
-      sweepNullifier: hex32(r), gasNoteCommitment: commitment,
+      stealthAccount, destination, amount, stealthId,
+      sweepNullifier: sweepNullifierFor(stealthAccount, stealthId), gasNoteCommitment: commitment,
     });
   }
   return { st, c };
@@ -191,6 +205,8 @@ test("fuzz: any single-field mutation of any statement changes the proof referen
       m[idx].gasNoteCommitment = fresh;
       mc[idx] = fresh;
     }
+    // Keep the mutated statement well formed: its sweep nullifier follows its stealth account.
+    m[idx].sweepNullifier = sweepNullifierFor(m[idx].stealthAccount, m[idx].stealthId);
     const mut = deriveProofReference(1n, verifier, m, mc);
     assert.notEqual(mut.commitmentRoot, base.commitmentRoot, `iter ${iter} field ${field}`);
     assert.throws(
@@ -239,7 +255,10 @@ test("fuzz: batches above the cap and duplicate sweep nullifiers are always reje
   for (let iter = 0; iter < 50; iter++) {
     const n = (r() % (MAX_BATCH - 1)) + 2;
     const { st, c } = randomBatch(r, n);
-    st[n - 1].sweepNullifier = st[r() % (n - 1)].sweepNullifier;
+    const dup = st[r() % (n - 1)];
+    st[n - 1].stealthAccount = dup.stealthAccount;
+    st[n - 1].stealthId = dup.stealthId;
+    st[n - 1].sweepNullifier = dup.sweepNullifier;
     assert.throws(() => deriveProofReference(1n, addr(r), st, c), /DuplicateInBatch/);
   }
 });

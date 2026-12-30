@@ -87,7 +87,7 @@ contract RefundHandler is Test {
         (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
             BUILDER.statements(n, salt, seeds);
         tx_.chainId = block.chainid;
-        tx_.nonce = FRAMES.nonceOf(sender);
+        tx_.nonce = FRAMES.nonceOf(vm.addr(seeds[0].ownerKey));
         tx_.sender = sender;
         tx_.maxFeePerGas = 1 gwei;
         tx_.proofRef = BUILDER.proofRef(st, c);
@@ -96,6 +96,7 @@ contract RefundHandler is Test {
         tx_.gasNoteNullifiers = nn;
         tx_.frames = BUILDER.frames(address(SWEEP), 1);
         tx_.noteAuths = BUILDER.authorize(tx_, seeds);
+        tx_.stealthAuths = BUILDER.authorizeStealth(tx_);
     }
 
     function executeFor(uint8 who, uint8 nRaw, uint96 valueRaw, uint32 gasUsed, bool sweepFails) external {
@@ -275,6 +276,7 @@ contract RefundIsolationUnitTest is Test {
         tx_.gasNoteNullifiers = nn;
         tx_.frames = builder.frames(address(sweep), 1);
         tx_.noteAuths = builder.authorize(tx_, seeds);
+        tx_.stealthAuths = builder.authorizeStealth(tx_);
         SelfFundedStealthFrame.ExecutionResult memory r = frames.execute(tx_, 60_000);
         uint256 credit = frames.refundCredit(address(evil));
         assertEq(credit, r.refundedToNotes);

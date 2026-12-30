@@ -7,6 +7,7 @@ Self-funded stealth sweeps with 96-byte proof references and explicit-target EIP
 - cd protocol && forge test -vv
 - ./scripts/fuzz-ci.sh
 - cd protocol/sdk && npm test
+- ./scripts/halmos.sh
 
 ## Contracts
 
@@ -15,4 +16,4 @@ Self-funded stealth sweeps with 96-byte proof references and explicit-target EIP
 
 ## Limits
 
-Unaudited reference model. Checks 96-byte envelope and commitment binding without on-chain FRI opening; models EIP-8141 frames rather than full client decoding; no ZK gas-note unlinkability proof. Spending a gas note reveals its opening and requires an ECDSA signature by the note owner; the SDK frame builder does not yet include note openings or signatures.
+Reference model only, without a security review. Checks 96-byte envelope and commitment binding without on-chain FRI opening; models EIP-8141 frames rather than full client decoding; no ZK gas-note unlinkability proof. Spending a gas note reveals its opening and requires an ECDSA signature by the note owner; every sweep statement requires an ECDSA signature by its stealth account key and a sweep nullifier bound to that account. The SDK computes the signing digests but does not sign.

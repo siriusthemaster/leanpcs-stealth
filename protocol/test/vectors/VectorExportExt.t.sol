@@ -26,14 +26,16 @@ contract VectorExportExt is Test {
                 values[i] = 1 ether;
             }
             (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
-                b.statementsFromSecrets(n, 902, secrets, values);
+                b.statementsFromSecrets(n, 902, secrets, values, address(this));
             LeanPcsStealthVerifier.ProofReference memory ref = v.deriveProofRef(st, c);
             console2.log("VECTOR n", n);
             console2.log(string.concat("chainid ", vm.toString(block.chainid)));
             console2.log(string.concat("verifier ", vm.toString(address(v))));
+            console2.log(string.concat("depositor ", vm.toString(address(this))));
             for (uint256 i = 0; i < n; i++) {
                 console2.log(string.concat("secret ", vm.toString(secrets[i])));
                 console2.log(string.concat("commitment ", vm.toString(c[i])));
+                console2.log(string.concat("noteid ", vm.toString(f.noteId(address(this), c[i]))));
                 console2.log(string.concat("nullifier ", vm.toString(nn[i])));
                 console2.log(string.concat("stealth ", vm.toString(st[i].stealthAccount)));
                 console2.log(string.concat("dest ", vm.toString(st[i].destination)));

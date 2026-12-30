@@ -38,7 +38,7 @@ contract LeanPcsBenchmarkTest is Test {
         (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
             builder.statements(n, salt, seeds);
         tx_.chainId = block.chainid;
-        tx_.nonce = frames.nonceOf(sender);
+        tx_.nonce = frames.nonceOf(vm.addr(seeds[0].ownerKey));
         tx_.sender = sender;
         tx_.maxFeePerGas = 1 gwei;
         tx_.proofRef = builder.proofRef(st, c);
@@ -47,6 +47,7 @@ contract LeanPcsBenchmarkTest is Test {
         tx_.gasNoteNullifiers = nn;
         tx_.frames = builder.frames(address(sweepTarget), 1);
         tx_.noteAuths = builder.authorize(tx_, seeds);
+        tx_.stealthAuths = builder.authorizeStealth(tx_);
     }
 
     function _key(bytes32 seed) internal pure returns (uint256) {

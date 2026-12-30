@@ -17,6 +17,13 @@ pragma solidity 0.8.28;
 ///
 ///      Nullifiers are recorded here so that a sweep statement and a gas note can each be consumed once.
 ///      Only registered consumers (the self-funded frame contract) may record consumption.
+///
+///      A sweep nullifier is bound to its stealth account:
+///        sweepNullifier = keccak256(SWEEP_NULLIFIER_DOMAIN, stealthAccount, stealthId)
+///      so a statement for one stealth account can never consume the nullifier of another. The
+///      registered consumer must additionally require an authorization by the stealth account key
+///      before it calls consumeSweeps (SelfFundedStealthFrame checks a signature over the frame
+///      transaction).
 contract LeanPcsStealthVerifier {
     uint256 public constant PROOF_REF_BYTES = 96;
     uint256 public constant MAX_BATCH = 8;
@@ -28,6 +35,7 @@ contract LeanPcsStealthVerifier {
     bytes32 public constant COMMIT_DOMAIN = keccak256("leanpcs-stealth/commitment-root/v1");
     bytes32 public constant CHALLENGE_DOMAIN = keccak256("leanpcs-stealth/eval-challenge/v1");
     bytes32 public constant OPENING_DOMAIN = keccak256("leanpcs-stealth/opening-digest/v1");
+    bytes32 public constant SWEEP_NULLIFIER_DOMAIN = keccak256("leanpcs-stealth/sweep-nullifier/v1");
 
     struct ProofReference {
         bytes32 commitmentRoot;
@@ -40,7 +48,8 @@ contract LeanPcsStealthVerifier {
     /// @param destination where swept funds go (must be non-zero).
     /// @param amount swept amount, informational for binding.
     /// @param stealthId commitment to the stealth public key / meta-address material.
-    /// @param sweepNullifier one-time nullifier of the stealth output.
+    /// @param sweepNullifier one-time nullifier of the stealth output, must equal
+    ///        sweepNullifierFor(stealthAccount, stealthId).
     /// @param gasNoteCommitment Privacy Pool gas-note commitment that funds this sweep's gas.
     struct SweepStatement {
         address stealthAccount;
@@ -77,6 +86,7 @@ contract LeanPcsStealthVerifier {
     error NotRegistrar();
     error NotConsumer();
     error ZeroConsumer();
+    error UnboundSweepNullifier(uint256 index);
 
     event ConsumerRegistered(address indexed consumer);
     event BatchVerified(bytes32 indexed commitmentRoot, uint256 count);
@@ -128,6 +138,11 @@ contract LeanPcsStealthVerifier {
             n = m;
         }
         return leaves[0];
+    }
+
+    /// @notice Canonical sweep nullifier of the stealth output (stealthAccount, stealthId).
+    function sweepNullifierFor(address stealthAccount, bytes32 stealthId) public pure returns (bytes32) {
+        return keccak256(abi.encode(SWEEP_NULLIFIER_DOMAIN, stealthAccount, stealthId));
     }
 
     function sweepLeaf(SweepStatement calldata s) public pure returns (bytes32) {
@@ -192,6 +207,7 @@ contract LeanPcsStealthVerifier {
                 s.stealthAccount == address(0) || s.destination == address(0) || s.stealthId == bytes32(0)
                     || s.sweepNullifier == bytes32(0)
             ) revert ZeroStatementField(i);
+            if (s.sweepNullifier != sweepNullifierFor(s.stealthAccount, s.stealthId)) revert UnboundSweepNullifier(i);
             if (commitments[i] == bytes32(0) || s.gasNoteCommitment != commitments[i]) {
                 revert ZeroGasNoteCommitment(i);
             }

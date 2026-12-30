@@ -48,6 +48,7 @@ contract LeanPcsStealthTest is Test {
     /// @dev Re-sign after mutating any signed field of a transaction built by _tx(n, salt, value).
     function _resign(SelfFundedStealthFrame.FrameTx memory tx_, uint256 n, uint256 salt, uint256 value) internal view {
         tx_.noteAuths = builder.authorize(tx_, _seeds(n, salt, value));
+        tx_.stealthAuths = builder.authorizeStealth(tx_);
     }
 
     function _tx(uint256 n, uint256 salt, uint256 noteValue)
@@ -59,7 +60,7 @@ contract LeanPcsStealthTest is Test {
         (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
             builder.statements(n, salt, seeds);
         tx_.chainId = block.chainid;
-        tx_.nonce = frames.nonceOf(sender);
+        tx_.nonce = frames.nonceOf(vm.addr(seeds[0].ownerKey));
         tx_.sender = sender;
         tx_.maxFeePerGas = 1 gwei;
         tx_.proofRef = builder.proofRef(st, c);
@@ -68,6 +69,7 @@ contract LeanPcsStealthTest is Test {
         tx_.gasNoteNullifiers = nn;
         tx_.frames = builder.frames(address(sweepTarget), n);
         tx_.noteAuths = builder.authorize(tx_, seeds);
+        tx_.stealthAuths = builder.authorizeStealth(tx_);
     }
 
     // ---------------- verifier ----------------
@@ -131,6 +133,8 @@ contract LeanPcsStealthTest is Test {
     function test_rejectDuplicateSweepNullifierInBatch() public {
         FrameTxBuilder.NoteSeed[] memory seeds = _seeds(2, 8, 1 ether);
         (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c,) = builder.statements(2, 8, seeds);
+        st[1].stealthAccount = st[0].stealthAccount;
+        st[1].stealthId = st[0].stealthId;
         st[1].sweepNullifier = st[0].sweepNullifier;
         bytes memory ref = builder.proofRef(st, c);
         vm.expectRevert(abi.encodeWithSelector(LeanPcsStealthVerifier.DuplicateInBatch.selector, st[0].sweepNullifier));
@@ -159,7 +163,8 @@ contract LeanPcsStealthTest is Test {
         assertEq(sweepTarget.sweeps(), 1);
         assertTrue(verifier.sweepNullifierUsed(tx_.statements[0].sweepNullifier));
         assertTrue(verifier.gasNoteNullifierUsed(tx_.gasNoteNullifiers[0]));
-        assertEq(frames.nonceOf(sender), 1);
+        assertEq(frames.nonceOf(tx_.noteAuths[0].owner), 1, "payer nonce advanced");
+        assertEq(frames.nonceOf(sender), 0, "refund recipient has no nonce role");
         assertTrue(frames.conserved());
         assertEq(address(0xC01).balance, r.chargedCost);
     }
@@ -187,7 +192,7 @@ contract LeanPcsStealthTest is Test {
     function test_rejectDoubleSpendNullifier() public {
         SelfFundedStealthFrame.FrameTx memory tx_ = _tx(1, 13, 1 ether);
         frames.execute(tx_, 50_000);
-        tx_.nonce = frames.nonceOf(sender);
+        tx_.nonce = frames.nonceOf(tx_.noteAuths[0].owner);
         _resign(tx_, 1, 13, 1 ether);
         vm.expectRevert(
             abi.encodeWithSelector(LeanPcsStealthVerifier.SweepNullifierSpent.selector, tx_.statements[0].sweepNullifier)

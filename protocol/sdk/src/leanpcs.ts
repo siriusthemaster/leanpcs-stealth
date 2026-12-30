@@ -10,6 +10,7 @@ export const GAS_NOTE_LEAF_DOMAIN = domain("leanpcs-stealth/gas-note-leaf/v1");
 export const COMMIT_DOMAIN = domain("leanpcs-stealth/commitment-root/v1");
 export const CHALLENGE_DOMAIN = domain("leanpcs-stealth/eval-challenge/v1");
 export const OPENING_DOMAIN = domain("leanpcs-stealth/opening-digest/v1");
+export const SWEEP_NULLIFIER_DOMAIN = domain("leanpcs-stealth/sweep-nullifier/v1");
 
 export interface SweepStatement {
   stealthAccount: string;
@@ -47,6 +48,17 @@ export function sweepLeaf(s: SweepStatement): string {
   );
 }
 
+/** Canonical sweep nullifier of the stealth output (stealthAccount, stealthId). */
+export function sweepNullifierFor(stealthAccount: string, stealthId: string): string {
+  return k(
+    abiEncode([
+      { type: "bytes32", value: SWEEP_NULLIFIER_DOMAIN },
+      { type: "address", value: stealthAccount },
+      { type: "bytes32", value: stealthId },
+    ]),
+  );
+}
+
 export function gasNoteLeaf(commitment: string): string {
   return k(abiEncode([{ type: "bytes32", value: GAS_NOTE_LEAF_DOMAIN }, { type: "bytes32", value: commitment }]));
 }
@@ -79,6 +91,9 @@ export function validateBatch(statements: SweepStatement[], commitments: string[
       s.sweepNullifier === ZERO32
     ) {
       throw new Error("ZeroStatementField");
+    }
+    if (s.sweepNullifier.toLowerCase() !== sweepNullifierFor(s.stealthAccount, s.stealthId)) {
+      throw new Error("UnboundSweepNullifier");
     }
     if (commitments[i] === ZERO32 || s.gasNoteCommitment.toLowerCase() !== commitments[i].toLowerCase()) {
       throw new Error("ZeroGasNoteCommitment");

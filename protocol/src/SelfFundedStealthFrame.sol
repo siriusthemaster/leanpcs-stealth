@@ -21,13 +21,27 @@ import {LeanPcsStealthVerifier} from "./LeanPcsStealthVerifier.sol";
 ///      Nullifiers are consumed in the settlement frame, which runs after validation.
 ///
 ///      Note ownership. A note secret is derived from a one-time owner key and a salt:
-///        secret = keccak256(NOTE_SECRET_DOMAIN, owner, salt)
-///      To spend a note the transaction opens it (owner, salt, value) and carries an ECDSA signature
-///      by `owner` over frameTxDigest(tx), which binds the chain, this contract, the nonce, the sender
-///      (the refund recipient), maxFeePerGas, the proof reference, the statements, the commitments,
-///      the nullifiers and every frame. The contract checks that the opening reproduces the
-///      commitment and the nullifier and that the opened value equals the deposit. This is a
+///        secret    = keccak256(NOTE_SECRET_DOMAIN, owner, salt)
+///      A deposit is recorded under a note id scoped to its depositor, so a deposit by one account can
+///      never occupy the slot of another account's deposit under the same commitment:
+///        noteId    = keccak256(NOTE_ID_DOMAIN, depositor, commitment)
+///        nullifier = keccak256(NOTE_NULLIFIER_DOMAIN, secret, noteId)
+///      The nullifier covers the commitment (and therefore the value), so two notes that share an
+///      owner and salt are spent independently.
+///      To spend a note the transaction opens it (owner, salt, value, depositor) and carries an ECDSA
+///      signature by `owner` over frameTxDigest(tx), which binds the chain, this contract, the nonce,
+///      the sender (the refund recipient), maxFeePerGas, the proof reference, the statements, the
+///      commitments, the nullifiers and every frame. The contract checks that the opening reproduces
+///      the commitment and the nullifier and that the opened value equals the deposit. This is a
 ///      reference-level stand-in for a zero-knowledge spend proof; it reveals the opening on chain.
+///
+///      Sweep authorization. Every statement carries an ECDSA signature by its stealth account key
+///      over stealthAuthDigest(tx) (a role-separated hash of frameTxDigest), and the verifier binds
+///      every sweep nullifier to its stealth account. Only the stealth key holder can therefore cause
+///      a sweep nullifier to be consumed, and only in the exact transaction it signed.
+///
+///      Nonce. The replay nonce is keyed by the payer (the owner key of the first gas note), which
+///      signs the transaction, so a third party cannot advance it.
 ///      This contract is a local model of frame execution on a pre-Hegota EVM. It is not a client.
 contract SelfFundedStealthFrame {
     uint8 public constant MODE_DEFAULT = 0;
@@ -44,9 +58,11 @@ contract SelfFundedStealthFrame {
     uint256 public constant MAX_FRAMES = 16;
 
     bytes32 public constant NOTE_COMMIT_DOMAIN = keccak256("leanpcs-stealth/gas-note-commitment/v1");
-    bytes32 public constant NOTE_NULLIFIER_DOMAIN = keccak256("leanpcs-stealth/gas-note-nullifier/v1");
+    bytes32 public constant NOTE_NULLIFIER_DOMAIN = keccak256("leanpcs-stealth/gas-note-nullifier/v2");
+    bytes32 public constant NOTE_ID_DOMAIN = keccak256("leanpcs-stealth/gas-note-id/v1");
     bytes32 public constant NOTE_SECRET_DOMAIN = keccak256("leanpcs-stealth/gas-note-secret/v1");
     bytes32 public constant FRAME_TX_AUTH_DOMAIN = keccak256("leanpcs-stealth/frame-tx-authorization/v1");
+    bytes32 public constant STEALTH_AUTH_DOMAIN = keccak256("leanpcs-stealth/stealth-sweep-authorization/v1");
 
     /// @dev secp256k1n / 2, upper bound for a non-malleable ECDSA `s`.
     uint256 private constant SECP256K1N_HALF = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
@@ -61,10 +77,19 @@ contract SelfFundedStealthFrame {
     }
 
     /// @notice Opening of one gas note plus the owner's signature over frameTxDigest(tx).
+    /// @param depositor the account that deposited the note (scopes the note id).
     struct NoteAuth {
         address owner;
         bytes32 salt;
         uint256 value;
+        address depositor;
+        uint8 v;
+        bytes32 r;
+        bytes32 s;
+    }
+
+    /// @notice Signature by a statement's stealth account key over stealthAuthDigest(tx).
+    struct StealthAuth {
         uint8 v;
         bytes32 r;
         bytes32 s;
@@ -73,7 +98,7 @@ contract SelfFundedStealthFrame {
     struct FrameTx {
         uint256 chainId;
         uint256 nonce;
-        /// @dev Nonce key and refund recipient. Bound into every note owner's signature.
+        /// @dev Refund recipient. Bound into every signature. The nonce is keyed by the payer.
         address sender;
         uint256 maxFeePerGas;
         bytes proofRef;
@@ -83,6 +108,8 @@ contract SelfFundedStealthFrame {
         Frame[] frames;
         /// @dev One entry per gas note, same order as gasNoteCommitments. Not covered by the digest.
         NoteAuth[] noteAuths;
+        /// @dev One entry per statement, same order as statements. Not covered by the digest.
+        StealthAuth[] stealthAuths;
     }
 
     struct Note {
@@ -112,7 +139,9 @@ contract SelfFundedStealthFrame {
 
     LeanPcsStealthVerifier public immutable VERIFIER;
 
+    /// @notice Gas notes keyed by noteId(depositor, commitment).
     mapping(bytes32 => Note) public notes;
+    /// @notice Replay nonce of each payer (owner key of the first gas note).
     mapping(address => uint256) public nonceOf;
 
     uint256 public totalDeposited;
@@ -152,9 +181,10 @@ contract SelfFundedStealthFrame {
     error NoteValueMismatch(uint256 index);
     error BadNoteAuth(uint256 index);
     error ZeroRecipient();
+    error BadStealthAuth(uint256 index);
 
-    event GasNoteDeposited(bytes32 indexed commitment, uint256 value);
-    event GasNoteSettled(bytes32 indexed commitment, bytes32 indexed nullifier, uint256 charged, uint256 refunded);
+    event GasNoteDeposited(bytes32 indexed noteId, bytes32 indexed commitment, address indexed depositor, uint256 value);
+    event GasNoteSettled(bytes32 indexed noteId, bytes32 indexed nullifier, uint256 charged, uint256 refunded);
     event RefundWithdrawn(address indexed account, address indexed to, uint256 amount);
     event FrameRan(uint256 indexed index, uint8 mode, address target, bool success);
 
@@ -171,8 +201,14 @@ contract SelfFundedStealthFrame {
         return keccak256(abi.encode(NOTE_COMMIT_DOMAIN, secret, value));
     }
 
-    function noteNullifier(bytes32 secret) public pure returns (bytes32) {
-        return keccak256(abi.encode(NOTE_NULLIFIER_DOMAIN, secret));
+    /// @notice Storage key of a deposit: the commitment scoped to the depositing account.
+    function noteId(address depositor, bytes32 commitment) public pure returns (bytes32) {
+        return keccak256(abi.encode(NOTE_ID_DOMAIN, depositor, commitment));
+    }
+
+    /// @notice Nullifier of the note `id` (see noteId). Covers the commitment and so the value.
+    function noteNullifier(bytes32 secret, bytes32 id) public pure returns (bytes32) {
+        return keccak256(abi.encode(NOTE_NULLIFIER_DOMAIN, secret, id));
     }
 
     /// @notice Note secret derived from the one-time owner key address and a private salt.
@@ -180,7 +216,8 @@ contract SelfFundedStealthFrame {
         return keccak256(abi.encode(NOTE_SECRET_DOMAIN, owner, salt));
     }
 
-    /// @notice Digest every note owner signs. Covers every FrameTx field except noteAuths.
+    /// @notice Digest every note owner signs. Covers every FrameTx field except noteAuths and
+    ///         stealthAuths.
     function frameTxDigest(FrameTx calldata tx_) public view returns (bytes32) {
         bytes32 domainSeparator =
             keccak256(abi.encode(FRAME_TX_AUTH_DOMAIN, block.chainid, address(this), address(VERIFIER)));
@@ -200,20 +237,26 @@ contract SelfFundedStealthFrame {
         return keccak256(abi.encodePacked(hex"1901", domainSeparator, body));
     }
 
-    function _recover(bytes32 digest, NoteAuth calldata a) private pure returns (address) {
-        if (uint256(a.s) > SECP256K1N_HALF || (a.v != 27 && a.v != 28)) return address(0);
-        return ecrecover(digest, a.v, a.r, a.s);
+    /// @notice Digest every stealth account key signs. Role separated from the note owner digest.
+    function stealthAuthDigest(FrameTx calldata tx_) public view returns (bytes32) {
+        return keccak256(abi.encode(STEALTH_AUTH_DOMAIN, frameTxDigest(tx_)));
     }
 
-    /// @notice Pre-deposit ETH into an unlinked gas note.
-    function depositGasNote(bytes32 commitment) external payable {
+    function _recover(bytes32 digest, uint8 v, bytes32 r, bytes32 s) private pure returns (address) {
+        if (uint256(s) > SECP256K1N_HALF || (v != 27 && v != 28)) return address(0);
+        return ecrecover(digest, v, r, s);
+    }
+
+    /// @notice Pre-deposit ETH into an unlinked gas note, recorded under noteId(msg.sender, commitment).
+    function depositGasNote(bytes32 commitment) external payable returns (bytes32 id) {
         if (commitment == bytes32(0)) revert ZeroCommitment();
         if (msg.value == 0) revert ZeroDeposit();
-        if (notes[commitment].deposited != 0) revert CommitmentExists();
-        notes[commitment] = Note({deposited: msg.value, remaining: msg.value, spent: false});
+        id = noteId(msg.sender, commitment);
+        if (notes[id].deposited != 0) revert CommitmentExists();
+        notes[id] = Note({deposited: msg.value, remaining: msg.value, spent: false});
         totalDeposited += msg.value;
         totalRemaining += msg.value;
-        emit GasNoteDeposited(commitment, msg.value);
+        emit GasNoteDeposited(id, commitment, msg.sender, msg.value);
     }
 
     // ---------------------------------------------------------------------
@@ -272,39 +315,60 @@ contract SelfFundedStealthFrame {
     function approveSelfFunded(FrameTx calldata tx_) public view returns (Validation memory v) {
         if (tx_.chainId != block.chainid) revert ChainMismatch();
         checkFrames(tx_);
-        if (nonceOf[tx_.sender] != tx_.nonce) revert Replay(nonceOf[tx_.sender], tx_.nonce);
+
+        uint256 count = tx_.gasNoteCommitments.length;
+        if (
+            tx_.gasNoteNullifiers.length != count || tx_.noteAuths.length != count
+                || tx_.stealthAuths.length != tx_.statements.length
+        ) revert LengthMismatch();
+
+        // Payer: the owner key that authorizes the first gas note, never an external paymaster. The
+        // nonce is keyed by the payer, so only a transaction the payer signed can advance it. An
+        // empty batch has no payer and is rejected by checkFresh below.
+        if (count != 0) {
+            v.payer = tx_.noteAuths[0].owner;
+            if (nonceOf[v.payer] != tx_.nonce) revert Replay(nonceOf[v.payer], tx_.nonce);
+        }
 
         v.commitmentRoot = VERIFIER.checkFresh(
             tx_.proofRef, tx_.statements, tx_.gasNoteCommitments, tx_.gasNoteNullifiers
         );
 
-        uint256 count = tx_.gasNoteCommitments.length;
-        if (tx_.gasNoteNullifiers.length != count || tx_.noteAuths.length != count) revert LengthMismatch();
         bytes32 digest = frameTxDigest(tx_);
         for (uint256 i = 0; i < count; i++) {
             bytes32 c = tx_.gasNoteCommitments[i];
-            Note storage note = notes[c];
+            NoteAuth calldata a = tx_.noteAuths[i];
+            bytes32 id = noteId(a.depositor, c);
+            Note storage note = notes[id];
             if (note.deposited == 0) revert UnknownNote(c);
             if (note.spent) revert NoteAlreadySpent(c);
             for (uint256 j = 0; j < i; j++) {
-                if (tx_.gasNoteCommitments[j] == c) revert DuplicateNote(c);
+                if (noteId(tx_.noteAuths[j].depositor, tx_.gasNoteCommitments[j]) == id) revert DuplicateNote(c);
             }
             // Spend authorization: the opening reproduces the commitment and the nullifier, the
             // opened value is the deposit, and the note owner signed this exact transaction.
-            NoteAuth calldata a = tx_.noteAuths[i];
             bytes32 secret = noteSecret(a.owner, a.salt);
             if (noteCommitment(secret, a.value) != c) revert BadNoteOpening(i);
-            if (noteNullifier(secret) != tx_.gasNoteNullifiers[i]) revert BadNullifier(i);
+            if (noteNullifier(secret, id) != tx_.gasNoteNullifiers[i]) revert BadNullifier(i);
             if (a.value != note.deposited) revert NoteValueMismatch(i);
-            address signer = _recover(digest, a);
+            address signer = _recover(digest, a.v, a.r, a.s);
             if (signer == address(0) || signer != a.owner) revert BadNoteAuth(i);
             v.available += note.remaining;
         }
+
+        // Sweep authorization: each statement's stealth account key signed this exact transaction.
+        // The verifier binds each sweep nullifier to its stealth account, so no other key can
+        // consume it.
+        bytes32 stealthDigest = keccak256(abi.encode(STEALTH_AUTH_DOMAIN, digest));
+        for (uint256 i = 0; i < tx_.statements.length; i++) {
+            StealthAuth calldata sa = tx_.stealthAuths[i];
+            address signer = _recover(stealthDigest, sa.v, sa.r, sa.s);
+            if (signer == address(0) || signer != tx_.statements[i].stealthAccount) revert BadStealthAuth(i);
+        }
+
         v.maxCost = maxCost(tx_);
         if (v.available < v.maxCost) revert InsufficientGasNote(v.available, v.maxCost);
         v.scope = APPROVE_BOTH;
-        // Payer: the owner key that authorized the first gas note, never an external paymaster.
-        v.payer = tx_.noteAuths[0].owner;
     }
 
     /// @notice Public-mempool admissibility: self-funded, explicit targets, no sponsor frame.
@@ -357,7 +421,7 @@ contract SelfFundedStealthFrame {
         r.payer = v.payer;
         r.commitmentRoot = v.commitmentRoot;
 
-        nonceOf[tx_.sender] += 1;
+        nonceOf[v.payer] += 1;
 
         uint256 budget = intrinsicGas(tx_.frames.length);
         for (uint256 i = 0; i < tx_.frames.length; i++) {
@@ -374,6 +438,7 @@ contract SelfFundedStealthFrame {
         _settleNotes(tx_, charged, r);
         settledSweeps += tx_.statements.length;
 
+        bool anySweepCommitted = false;
         for (uint256 i = 1; i < tx_.frames.length; i++) {
             Frame calldata f = tx_.frames[i];
             if (f.mode != MODE_SENDER) continue;
@@ -384,11 +449,14 @@ contract SelfFundedStealthFrame {
                 r.sweepReverted = true;
                 break;
             }
+            anySweepCommitted = true;
         }
 
-        // Sweep nullifiers are consumed only when every sweep frame succeeded, so a reverted
-        // sweep can be retried later with a fresh gas note.
-        if (!r.sweepReverted) {
+        // Sweep nullifiers stay fresh only when no sweep frame committed any effect (the first
+        // SENDER frame reverted), so that batch can be retried later with a fresh gas note. Once
+        // any SENDER frame has committed, earlier frames are not rolled back by a later failure,
+        // so the statements are consumed to keep them from being replayed.
+        if (anySweepCommitted) {
             VERIFIER.consumeSweeps(tx_.proofRef, tx_.statements, tx_.gasNoteCommitments);
         }
 
@@ -405,8 +473,8 @@ contract SelfFundedStealthFrame {
         uint256 remainingCharge = charged;
         uint256 refundTotal = 0;
         for (uint256 i = 0; i < tx_.gasNoteCommitments.length; i++) {
-            bytes32 c = tx_.gasNoteCommitments[i];
-            Note storage note = notes[c];
+            bytes32 id = noteId(tx_.noteAuths[i].depositor, tx_.gasNoteCommitments[i]);
+            Note storage note = notes[id];
             uint256 take = note.remaining < remainingCharge ? note.remaining : remainingCharge;
             uint256 refund = note.remaining - take;
             remainingCharge -= take;
@@ -414,7 +482,7 @@ contract SelfFundedStealthFrame {
             note.spent = true;
             totalRemaining -= take + refund;
             refundTotal += refund;
-            emit GasNoteSettled(c, tx_.gasNoteNullifiers[i], take, refund);
+            emit GasNoteSettled(id, tx_.gasNoteNullifiers[i], take, refund);
         }
         totalCharged += charged;
         totalRefunded += refundTotal;

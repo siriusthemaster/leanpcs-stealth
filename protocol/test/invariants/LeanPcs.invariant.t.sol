@@ -27,6 +27,8 @@ contract FrameHandler is Test {
     uint256 public doubleSpendAccepted;
     uint256 public emptyTargetAttempts;
     uint256 public emptyTargetAccepted;
+    uint256 public squatAttempts;
+    uint256 public squatAccepted;
     uint256 public ghostDeposited;
     uint256 public salt;
 
@@ -73,7 +75,7 @@ contract FrameHandler is Test {
         (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
             BUILDER.statements(n, salt, seeds);
         tx_.chainId = block.chainid;
-        tx_.nonce = FRAMES.nonceOf(SENDER);
+        tx_.nonce = FRAMES.nonceOf(vm.addr(seeds[0].ownerKey));
         tx_.sender = SENDER;
         tx_.maxFeePerGas = 1 gwei;
         tx_.proofRef = BUILDER.proofRef(st, c);
@@ -82,6 +84,7 @@ contract FrameHandler is Test {
         tx_.gasNoteNullifiers = nn;
         tx_.frames = BUILDER.frames(address(SWEEP), 1);
         tx_.noteAuths = BUILDER.authorize(tx_, seeds);
+        tx_.stealthAuths = BUILDER.authorizeStealth(tx_);
     }
 
     function executeBatch(uint8 n, uint96 noteValue, uint32 gasUsed, bool sweepFails) external {
@@ -105,11 +108,13 @@ contract FrameHandler is Test {
         if (history.length == 0) return;
         uint256 k = index % history.length;
         SelfFundedStealthFrame.FrameTx memory tx_ = history[k];
-        tx_.nonce = FRAMES.nonceOf(SENDER);
-        // Re-sign with the original note owners so the replay is rejected by nullifier and note
-        // state, not merely by a stale signature.
+        // Re-sign with the original note owners and the payer's current nonce so the replay is
+        // rejected by nullifier and note state, not merely by a stale signature or nonce.
         uint256[3] memory m = historyMeta[k];
-        tx_.noteAuths = BUILDER.authorize(tx_, _seeds(m[0], m[1], m[2]));
+        FrameTxBuilder.NoteSeed[] memory seeds = _seeds(m[0], m[1], m[2]);
+        tx_.nonce = FRAMES.nonceOf(vm.addr(seeds[0].ownerKey));
+        tx_.noteAuths = BUILDER.authorize(tx_, seeds);
+        tx_.stealthAuths = BUILDER.authorizeStealth(tx_);
         doubleSpendAttempts += 1;
         try FRAMES.execute(tx_, 50_000) {
             doubleSpendAccepted += 1;
@@ -126,6 +131,64 @@ contract FrameHandler is Test {
             emptyTargetAccepted += 1;
         } catch {}
         _push(tx_, n, 1 ether);
+    }
+
+    /// @notice A third party copies the statements of an earlier transaction under its own fresh
+    ///         gas notes and tries to consume their sweep nullifiers without the stealth keys:
+    ///         mode 0 replays the earlier stealth signatures, mode 1 signs with its own key,
+    ///         mode 2 claims the nullifiers under its own stealth accounts.
+    function squatSweep(uint256 index, uint8 mode, uint256 keySeed) external {
+        if (history.length == 0) return;
+        SelfFundedStealthFrame.FrameTx memory victim = history[index % history.length];
+        uint256 n = victim.statements.length;
+        salt += 1;
+        FrameTxBuilder.NoteSeed[] memory seeds = _seeds(salt, n, 1 ether);
+        for (uint256 i = 0; i < n; i++) {
+            vm.deal(address(this), 1 ether);
+            FRAMES.depositGasNote{value: 1 ether}(BUILDER.commitmentOf(seeds[i]));
+            ghostDeposited += 1 ether;
+        }
+        (LeanPcsStealthVerifier.SweepStatement[] memory own, bytes32[] memory c, bytes32[] memory nn) =
+            BUILDER.statements(n, salt, seeds);
+        LeanPcsStealthVerifier.SweepStatement[] memory st = new LeanPcsStealthVerifier.SweepStatement[](n);
+        for (uint256 i = 0; i < n; i++) {
+            st[i] = LeanPcsStealthVerifier.SweepStatement({
+                stealthAccount: mode % 3 == 2 ? own[i].stealthAccount : victim.statements[i].stealthAccount,
+                destination: victim.statements[i].destination,
+                amount: victim.statements[i].amount,
+                stealthId: mode % 3 == 2 ? own[i].stealthId : victim.statements[i].stealthId,
+                sweepNullifier: victim.statements[i].sweepNullifier,
+                gasNoteCommitment: c[i]
+            });
+        }
+        SelfFundedStealthFrame.FrameTx memory tx_;
+        tx_.chainId = block.chainid;
+        tx_.nonce = FRAMES.nonceOf(vm.addr(seeds[0].ownerKey));
+        tx_.sender = address(this);
+        tx_.maxFeePerGas = 1 gwei;
+        tx_.proofRef = BUILDER.proofRef(st, c);
+        tx_.statements = st;
+        tx_.gasNoteCommitments = c;
+        tx_.gasNoteNullifiers = nn;
+        tx_.frames = BUILDER.frames(address(SWEEP), 1);
+        tx_.noteAuths = BUILDER.authorize(tx_, seeds);
+        if (mode % 3 == 1) {
+            uint256 key = _key(keccak256(abi.encode("squat-key", keySeed)));
+            bytes32 digest = FRAMES.stealthAuthDigest(tx_);
+            tx_.stealthAuths = new SelfFundedStealthFrame.StealthAuth[](n);
+            for (uint256 i = 0; i < n; i++) {
+                (uint8 v, bytes32 r, bytes32 sg) = vm.sign(key, digest);
+                tx_.stealthAuths[i] = SelfFundedStealthFrame.StealthAuth({v: v, r: r, s: sg});
+            }
+        } else if (mode % 3 == 2) {
+            tx_.stealthAuths = BUILDER.authorizeStealth(tx_);
+        } else {
+            tx_.stealthAuths = victim.stealthAuths;
+        }
+        squatAttempts += 1;
+        try FRAMES.execute(tx_, 50_000) {
+            squatAccepted += 1;
+        } catch {}
     }
 
     function withdrawRefunds() external {
@@ -197,6 +260,11 @@ contract LeanPcsInvariantTest is StdInvariant, Test {
     function invariant_explicitTargetEnforcement() public view {
         assertEq(handler.emptyTargetAccepted(), 0);
     }
+
+    /// @notice Sweep authorization: a copied statement never executes without its stealth key.
+    function invariant_sweepNullifierNeedsStealthKey() public view {
+        assertEq(handler.squatAccepted(), 0);
+    }
 }
 
 contract FrameHandlerSanityTest is Test {
@@ -218,6 +286,11 @@ contract FrameHandlerSanityTest is Test {
         h.emptyTarget(1, 2);
         assertEq(h.emptyTargetAttempts(), 1);
         assertEq(h.emptyTargetAccepted(), 0);
+        h.squatSweep(1, 0, 1);
+        h.squatSweep(1, 1, 2);
+        h.squatSweep(1, 2, 3);
+        assertEq(h.squatAttempts(), 3);
+        assertEq(h.squatAccepted(), 0);
         assertGt(v.consumedGasNoteNullifiers(), 0);
     }
 }

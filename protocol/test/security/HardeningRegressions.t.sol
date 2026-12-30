@@ -31,6 +31,7 @@ contract HardeningRegressionTest is Test {
     // Disposable test keys only.
     uint256 internal constant VICTIM_KEY = 0xA11CE;
     uint256 internal constant ATTACKER_KEY = 0xBADBAD;
+    uint256 internal constant STEALTH_KEY = 0x57EA1;
     address internal victim;
     address internal attacker;
 
@@ -95,18 +96,24 @@ contract HardeningRegressionTest is Test {
 
     function _statement(bytes32 commitment, bytes32 gasNullifier)
         internal
-        pure
+        view
         returns (LeanPcsStealthVerifier.SweepStatement[] memory st)
     {
+        address stealth = vm.addr(STEALTH_KEY);
+        bytes32 id = keccak256(abi.encode("id", commitment, gasNullifier));
         st = new LeanPcsStealthVerifier.SweepStatement[](1);
         st[0] = LeanPcsStealthVerifier.SweepStatement({
-            stealthAccount: address(0x57EA),
+            stealthAccount: stealth,
             destination: address(0xDE57),
             amount: 1 ether,
-            stealthId: keccak256(abi.encode("id", commitment)),
-            sweepNullifier: keccak256(abi.encode("sweep", commitment, gasNullifier)),
+            stealthId: id,
+            sweepNullifier: verifier.sweepNullifierFor(stealth, id),
             gasNoteCommitment: commitment
         });
+    }
+
+    function _nullifier(Opening memory o, address depositor) internal view returns (bytes32) {
+        return frames.noteNullifier(_secret(vm.addr(o.key), o.salt), frames.noteId(depositor, _commitment(o)));
     }
 
     function _frames(address target, bytes memory data) internal view returns (SelfFundedStealthFrame.Frame[] memory fr) {
@@ -118,7 +125,7 @@ contract HardeningRegressionTest is Test {
     function _honest(Opening memory o, address sender, uint256 fee) internal view returns (SelfFundedStealthFrame.FrameTx memory t) {
         t = _build(
             _commitment(o),
-            frames.noteNullifier(_secret(vm.addr(o.key), o.salt)),
+            _nullifier(o, vm.addr(o.key)),
             sender,
             fee,
             address(sink),
@@ -126,12 +133,21 @@ contract HardeningRegressionTest is Test {
         );
     }
 
-    /// @dev API-dependent: attach the note opening and the owner signature (NoteAuth).
+    /// @dev Attach the note opening, the owner signature and the stealth key signature. The note
+    ///      was deposited by its owner address.
     function _sign(SelfFundedStealthFrame.FrameTx memory t, Opening memory o) internal view {
+        _signAs(t, o, vm.addr(o.key));
+    }
+
+    function _signAs(SelfFundedStealthFrame.FrameTx memory t, Opening memory o, address depositor) internal view {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(o.key, frames.frameTxDigest(t));
         t.noteAuths = new SelfFundedStealthFrame.NoteAuth[](1);
-        t.noteAuths[0] =
-            SelfFundedStealthFrame.NoteAuth({owner: vm.addr(o.key), salt: o.salt, value: o.value, v: v, r: r, s: s});
+        t.noteAuths[0] = SelfFundedStealthFrame.NoteAuth({
+            owner: vm.addr(o.key), salt: o.salt, value: o.value, depositor: depositor, v: v, r: r, s: s
+        });
+        (v, r, s) = vm.sign(STEALTH_KEY, frames.stealthAuthDigest(t));
+        t.stealthAuths = new SelfFundedStealthFrame.StealthAuth[](1);
+        t.stealthAuths[0] = SelfFundedStealthFrame.StealthAuth({v: v, r: r, s: s});
     }
 
     /// @dev API-dependent: withdraw msg.sender's refund credit to `to` (withdrawRefund(address)).
@@ -139,8 +155,9 @@ contract HardeningRegressionTest is Test {
         return frames.withdrawRefund(to);
     }
 
-    function _spent(bytes32 c) internal view returns (bool spent) {
-        (,, spent) = frames.notes(c);
+    /// @dev Spent flag of commitment `c` deposited by `depositor`.
+    function _spent(bytes32 c, address depositor) internal view returns (bool spent) {
+        (,, spent) = frames.notes(frames.noteId(depositor, c));
     }
 
     // ------------------------------------------------------------------ Note ownership auth
@@ -151,11 +168,11 @@ contract HardeningRegressionTest is Test {
         bytes32 c = _deposit(v, 5 ether);
         SelfFundedStealthFrame.FrameTx memory t =
             _build(c, keccak256("random"), attacker, 0, address(sink), abi.encodeCall(HardeningSink.ping, ()));
-        _sign(t, Opening({key: ATTACKER_KEY, salt: keccak256("attacker salt"), value: 5 ether}));
+        _signAs(t, Opening({key: ATTACKER_KEY, salt: keccak256("attacker salt"), value: 5 ether}), victim);
         vm.prank(attacker);
         vm.expectRevert(abi.encodeWithSelector(BAD_NOTE_OPENING, 0));
         frames.execute(t, 0);
-        assertFalse(_spent(c), "victim note untouched");
+        assertFalse(_spent(c, victim), "victim note untouched");
         assertEq(frames.refundCredit(attacker), 0, "no credit to attacker");
     }
 
@@ -168,7 +185,7 @@ contract HardeningRegressionTest is Test {
         _sign(t, v);
         vm.expectRevert(abi.encodeWithSelector(BAD_NULLIFIER, 0));
         frames.execute(t, 0);
-        assertFalse(_spent(c));
+        assertFalse(_spent(c, victim));
     }
 
     /// The executor cannot raise the fee or the gas budget the note owner signed.
@@ -184,7 +201,7 @@ contract HardeningRegressionTest is Test {
         t.frames[1].gasLimit = 1_000_000_000;
         vm.expectRevert(abi.encodeWithSelector(BAD_NOTE_AUTH, 0));
         frames.execute(t, type(uint256).max);
-        assertFalse(_spent(c));
+        assertFalse(_spent(c, victim));
     }
 
     // ------------------------------------------------------------------ Sender frame target guard
@@ -197,7 +214,7 @@ contract HardeningRegressionTest is Test {
         g[0] = keccak256("victim gas nullifier");
         SelfFundedStealthFrame.FrameTx memory t = _build(
             c,
-            frames.noteNullifier(_secret(attacker, a.salt)),
+            _nullifier(a, attacker),
             attacker,
             0,
             address(verifier),
@@ -216,7 +233,7 @@ contract HardeningRegressionTest is Test {
         bytes32 c = _deposit(a, 1 ether);
         SelfFundedStealthFrame.FrameTx memory t = _build(
             c,
-            frames.noteNullifier(_secret(attacker, a.salt)),
+            _nullifier(a, attacker),
             attacker,
             0,
             address(frames),
@@ -244,7 +261,7 @@ contract HardeningRegressionTest is Test {
         vm.expectRevert(abi.encodeWithSelector(BAD_NOTE_AUTH, 0));
         frames.execute(copied, 0);
         assertEq(frames.refundCredit(attacker), 0, "copier gets nothing");
-        assertFalse(_spent(c));
+        assertFalse(_spent(c, victim));
 
         frames.execute(honest, 0);
         assertGt(frames.refundCredit(victim), 1.99 ether, "refund reaches the signed sender");
@@ -308,6 +325,6 @@ contract HardeningRegressionTest is Test {
         _sign(t, v);
         vm.expectRevert(abi.encodeWithSelector(NOTE_VALUE_MISMATCH, 0));
         frames.execute(t, 0);
-        assertFalse(_spent(c));
+        assertFalse(_spent(c, victim));
     }
 }

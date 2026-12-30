@@ -41,7 +41,7 @@ contract BatchBoundaryTest is Test {
         (LeanPcsStealthVerifier.SweepStatement[] memory st, bytes32[] memory c, bytes32[] memory nn) =
             builder.statements(n, salt, seeds);
         tx_.chainId = block.chainid;
-        tx_.nonce = frames.nonceOf(sender);
+        tx_.nonce = frames.nonceOf(vm.addr(seeds[0].ownerKey));
         tx_.sender = sender;
         tx_.maxFeePerGas = 1 gwei;
         tx_.proofRef = builder.proofRef(st, c);
@@ -50,6 +50,7 @@ contract BatchBoundaryTest is Test {
         tx_.gasNoteNullifiers = nn;
         tx_.frames = builder.frames(address(sweepTarget), senderFrames);
         tx_.noteAuths = builder.authorize(tx_, seeds);
+        tx_.stealthAuths = builder.authorizeStealth(tx_);
     }
 
     // ---- statement count boundary ----
@@ -85,7 +86,7 @@ contract BatchBoundaryTest is Test {
         uint256 deposited = frames.totalDeposited();
         vm.expectRevert();
         frames.execute(tx_, 100_000);
-        assertEq(frames.nonceOf(sender), 0);
+        assertEq(frames.nonceOf(vm.addr(0xB001)), 0);
         assertEq(frames.totalDeposited(), deposited);
         assertEq(frames.totalRemaining(), deposited);
         assertEq(frames.totalCharged(), 0);
@@ -104,12 +105,15 @@ contract BatchBoundaryTest is Test {
         assertEq(verifier.consumedSweepNullifiers(), 16);
         assertEq(verifier.consumedGasNoteNullifiers(), 16);
         assertEq(verifier.verifiedBatches(), 2);
-        assertEq(frames.nonceOf(sender), 2);
+        assertEq(frames.nonceOf(vm.addr(0xB001)), 2, "payer nonce");
+        assertEq(frames.nonceOf(sender), 0);
         assertTrue(frames.conserved());
     }
 
     function test_sixteenthStatementDuplicateNullifierRejected() public {
         SelfFundedStealthFrame.FrameTx memory tx_ = _tx(8, 5, 1);
+        tx_.statements[7].stealthAccount = tx_.statements[0].stealthAccount;
+        tx_.statements[7].stealthId = tx_.statements[0].stealthId;
         tx_.statements[7].sweepNullifier = tx_.statements[0].sweepNullifier;
         tx_.proofRef = builder.proofRef(tx_.statements, tx_.gasNoteCommitments);
         vm.expectRevert(

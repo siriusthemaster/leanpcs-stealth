@@ -1,6 +1,6 @@
 // Builder for ACDT #109 compliant, self-funded EIP-8141 stealth sweep frame transactions.
 // Mirrors protocol/src/SelfFundedStealthFrame.sol.
-import { abiEncode, bytesToHex, domain, hexToBytes, keccak256 } from "./keccak.ts";
+import { abiEncode, bytesToHex, concat, domain, hexToBytes, keccak256, type AbiValue } from "./keccak.ts";
 import { deriveProofReference, encodeProofRef, type SweepStatement } from "./leanpcs.ts";
 
 export const MODE_DEFAULT = 0;
@@ -19,7 +19,11 @@ export const MAX_FRAMES = 16;
 export const ZERO_ADDRESS = "0x" + "00".repeat(20);
 
 export const NOTE_COMMIT_DOMAIN = domain("leanpcs-stealth/gas-note-commitment/v1");
-export const NOTE_NULLIFIER_DOMAIN = domain("leanpcs-stealth/gas-note-nullifier/v1");
+export const NOTE_NULLIFIER_DOMAIN = domain("leanpcs-stealth/gas-note-nullifier/v2");
+export const NOTE_ID_DOMAIN = domain("leanpcs-stealth/gas-note-id/v1");
+export const NOTE_SECRET_DOMAIN = domain("leanpcs-stealth/gas-note-secret/v1");
+export const FRAME_TX_AUTH_DOMAIN = domain("leanpcs-stealth/frame-tx-authorization/v1");
+export const STEALTH_AUTH_DOMAIN = domain("leanpcs-stealth/stealth-sweep-authorization/v1");
 export const STEALTH_DOMAIN = domain("leanpcs-stealth/receive-derivation/v1");
 
 export interface Frame {
@@ -41,8 +45,21 @@ export interface FrameTx {
   gasNoteCommitments: string[];
   gasNoteNullifiers: string[];
   frames: Frame[];
-  /** Modeled payer: derived from the first gas-note commitment, never an external paymaster. */
+  /**
+   * Payer: the owner key of the first gas note, never an external paymaster. The replay nonce is
+   * keyed by this address, so `nonce` must be the payer's current nonce.
+   */
   payer: string;
+  /** Note openings in note order (signatures are attached by the caller's signer). */
+  noteOpenings: GasNoteOpening[];
+}
+
+/** Opening of one gas note. `depositor` is the account that called depositGasNote. */
+export interface GasNoteOpening {
+  owner: string;
+  salt: string;
+  value: bigint;
+  depositor: string;
 }
 
 function isAddress(a: string): boolean {
@@ -63,12 +80,126 @@ export function noteCommitment(secret: string, value: bigint): string {
   );
 }
 
-export function noteNullifier(secret: string): string {
-  return bytesToHex(keccak256(abiEncode([{ type: "bytes32", value: NOTE_NULLIFIER_DOMAIN }, { type: "bytes32", value: secret }])));
+/** Note secret derived from the one-time owner key address and a private salt. */
+export function noteSecret(owner: string, salt: string): string {
+  return bytesToHex(
+    keccak256(abiEncode([{ type: "bytes32", value: NOTE_SECRET_DOMAIN }, { type: "address", value: owner }, { type: "bytes32", value: salt }])),
+  );
 }
 
-export function notePayer(commitment: string): string {
-  return "0x" + commitment.slice(-40);
+/** Storage key of a deposit: the commitment scoped to the depositing account. */
+export function noteId(depositor: string, commitment: string): string {
+  return bytesToHex(
+    keccak256(abiEncode([{ type: "bytes32", value: NOTE_ID_DOMAIN }, { type: "address", value: depositor }, { type: "bytes32", value: commitment }])),
+  );
+}
+
+/** Nullifier of the note `id` (see noteId). Covers the commitment and so the value. */
+export function noteNullifier(secret: string, id: string): string {
+  return bytesToHex(
+    keccak256(abiEncode([{ type: "bytes32", value: NOTE_NULLIFIER_DOMAIN }, { type: "bytes32", value: secret }, { type: "bytes32", value: id }])),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Signing digests (mirror frameTxDigest and stealthAuthDigest in the contract).
+// ---------------------------------------------------------------------------
+
+function word(v: AbiValue): Uint8Array {
+  return abiEncode([v]);
+}
+
+function u(n: bigint | number): Uint8Array {
+  return word({ type: "uint256", value: BigInt(n) });
+}
+
+function padRight(b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(Math.ceil(b.length / 32) * 32);
+  out.set(b);
+  return out;
+}
+
+/** abi.encode(SweepStatement[]) */
+export function encodeStatements(statements: SweepStatement[]): Uint8Array {
+  const items = statements.map((s) =>
+    abiEncode([
+      { type: "address", value: s.stealthAccount },
+      { type: "address", value: s.destination },
+      { type: "uint256", value: s.amount },
+      { type: "bytes32", value: s.stealthId },
+      { type: "bytes32", value: s.sweepNullifier },
+      { type: "bytes32", value: s.gasNoteCommitment },
+    ]),
+  );
+  return concat(u(32), u(statements.length), ...items);
+}
+
+/** abi.encode(Frame[]) with the dynamic `data` member of each frame. */
+export function encodeFrames(frames: Frame[]): Uint8Array {
+  const items = frames.map((f) => {
+    const data = hexToBytes(f.data);
+    return concat(
+      u(f.mode),
+      u(f.flags),
+      word({ type: "address", value: f.target }),
+      u(f.gasLimit),
+      u(f.value),
+      u(6 * 32),
+      u(data.length),
+      padRight(data),
+    );
+  });
+  const offsets: Uint8Array[] = [];
+  let off = 32 * frames.length;
+  for (const it of items) {
+    offsets.push(u(off));
+    off += it.length;
+  }
+  return concat(u(32), u(frames.length), ...offsets, ...items);
+}
+
+type DigestFields = Pick<
+  FrameTx,
+  "chainId" | "nonce" | "sender" | "maxFeePerGas" | "proofRef" | "statements" | "gasNoteCommitments" | "gasNoteNullifiers" | "frames"
+>;
+
+/** Digest every note owner signs (EIP-191 version 0x01 style, as in the contract). */
+export function frameTxDigest(tx: DigestFields, frameContract: string, verifier: string): string {
+  const domainSeparator = keccak256(
+    abiEncode([
+      { type: "bytes32", value: FRAME_TX_AUTH_DOMAIN },
+      { type: "uint256", value: tx.chainId },
+      { type: "address", value: frameContract },
+      { type: "address", value: verifier },
+    ]),
+  );
+  const packed = (xs: string[]) => concat(...xs.map((x) => hexToBytes(x)));
+  const body = keccak256(
+    abiEncode([
+      { type: "uint256", value: tx.chainId },
+      { type: "uint256", value: tx.nonce },
+      { type: "address", value: tx.sender },
+      { type: "uint256", value: tx.maxFeePerGas },
+      { type: "bytes32", value: bytesToHex(keccak256(hexToBytes(tx.proofRef))) },
+      { type: "bytes32", value: bytesToHex(keccak256(encodeStatements(tx.statements))) },
+      { type: "bytes32", value: bytesToHex(keccak256(packed(tx.gasNoteCommitments))) },
+      { type: "bytes32", value: bytesToHex(keccak256(packed(tx.gasNoteNullifiers))) },
+      { type: "bytes32", value: bytesToHex(keccak256(encodeFrames(tx.frames))) },
+    ]),
+  );
+  return bytesToHex(keccak256(concat(Uint8Array.from([0x19, 0x01]), domainSeparator, body)));
+}
+
+/** Digest every statement's stealth account key signs. Role separated from frameTxDigest. */
+export function stealthAuthDigest(tx: DigestFields, frameContract: string, verifier: string): string {
+  return bytesToHex(
+    keccak256(
+      abiEncode([
+        { type: "bytes32", value: STEALTH_AUTH_DOMAIN },
+        { type: "bytes32", value: frameTxDigest(tx, frameContract, verifier) },
+      ]),
+    ),
+  );
 }
 
 export function intrinsicGas(frameCount: number): bigint {
@@ -90,7 +221,7 @@ export interface BuildInput {
   frameContract: string;
   sweepTarget: string;
   statements: SweepStatement[];
-  gasNotes: { secret: string; value: bigint }[];
+  gasNotes: GasNoteOpening[];
   sweepCalldata?: string[];
 }
 
@@ -106,8 +237,10 @@ export function buildSelfFundedSweep(input: BuildInput): FrameTx {
   assertExplicitTarget(input.sender, -1);
   if (input.gasNotes.length !== input.statements.length) throw new Error("LengthMismatch");
 
-  const gasNoteCommitments = input.gasNotes.map((n) => noteCommitment(n.secret, n.value));
-  const gasNoteNullifiers = input.gasNotes.map((n) => noteNullifier(n.secret));
+  input.gasNotes.forEach((n) => assertExplicitTarget(n.depositor, -1));
+  const secrets = input.gasNotes.map((n) => noteSecret(n.owner, n.salt));
+  const gasNoteCommitments = input.gasNotes.map((n, i) => noteCommitment(secrets[i], n.value));
+  const gasNoteNullifiers = input.gasNotes.map((n, i) => noteNullifier(secrets[i], noteId(n.depositor, gasNoteCommitments[i])));
   input.statements.forEach((s, i) => {
     if (s.gasNoteCommitment.toLowerCase() !== gasNoteCommitments[i].toLowerCase()) throw new Error("GasNoteMismatch");
   });
@@ -139,7 +272,8 @@ export function buildSelfFundedSweep(input: BuildInput): FrameTx {
     gasNoteCommitments,
     gasNoteNullifiers,
     frames,
-    payer: notePayer(gasNoteCommitments[0]),
+    payer: input.gasNotes[0].owner,
+    noteOpenings: input.gasNotes.map((n) => ({ ...n })),
   };
   if (available < maxCost(tx)) throw new Error("InsufficientGasNote");
   return tx;
